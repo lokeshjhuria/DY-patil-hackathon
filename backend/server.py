@@ -21,7 +21,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from utils import (
     hash_password, verify_password, create_jwt, decode_jwt,
     parse_github_url, fetch_github_user, fetch_github_repos,
-    fetch_repo_commits, fetch_repo_languages,
+    fetch_repo_commits, fetch_repo_languages, fetch_repo_signals,
     detect_ai_commits, demo_profile, build_activity_from_commits, classify_complexity,
     fetch_jobs_remoteok, fetch_jobs_arbeitnow, demo_jobs,
 )
@@ -254,9 +254,11 @@ async def _fetch_profile_from_github(parsed: Dict[str, str]) -> Dict[str, Any]:
     top_repos = sorted(repos_raw, key=lambda r: (r.get("stargazers_count", 0), r.get("size", 0)), reverse=True)[:5]
     tasks_commits = [fetch_repo_commits(owner, r["name"], limit=15) for r in top_repos]
     tasks_langs = [fetch_repo_languages(owner, r["name"]) for r in top_repos]
-    commits_lists, langs_lists = await asyncio.gather(
+    tasks_signals = [fetch_repo_signals(owner, r["name"], r.get("default_branch", "HEAD")) for r in top_repos]
+    commits_lists, langs_lists, signals_lists = await asyncio.gather(
         asyncio.gather(*tasks_commits, return_exceptions=True),
         asyncio.gather(*tasks_langs, return_exceptions=True),
+        asyncio.gather(*tasks_signals, return_exceptions=True),
     )
     # aggregate languages
     agg_langs: Dict[str, int] = {}
@@ -273,6 +275,12 @@ async def _fetch_profile_from_github(parsed: Dict[str, str]) -> Dict[str, Any]:
         if isinstance(cl, list):
             all_commits.extend(cl)
 
+    signals_by_repo: Dict[str, Any] = {}
+    for r, s in zip(top_repos, signals_lists):
+        if isinstance(s, Exception):
+            continue
+        signals_by_repo[r["name"]] = s
+
     repos_norm = [_normalize_repo(r) for r in repos_raw]
     return {
         "user": {
@@ -287,6 +295,7 @@ async def _fetch_profile_from_github(parsed: Dict[str, str]) -> Dict[str, Any]:
         "languages": lang_pct,
         "activity": build_activity_from_commits(all_commits),
         "all_commits": all_commits,
+        "signals": signals_by_repo,
         "demo": False,
     }
 

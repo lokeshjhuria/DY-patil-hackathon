@@ -13,8 +13,11 @@ EMERGENT_LLM_KEY = os.environ.get("EMERGENT_LLM_KEY", "")
 SYSTEM_PROMPT = """You are a senior staff engineer and tech-hiring bar-raiser. You evaluate developers with brutal honesty,
 but constructive tone. Always return STRICT JSON only, no prose, no markdown fences. Every score is 0-100 integer.
 Skill level is one of: Beginner, Intermediate, Advanced.
-Gap analysis must be SPECIFIC to what you actually see in the data: mention exact tech, naming patterns, missing practices.
-Never give generic advice like "learn data structures". Always mention actual observed signals.
+Gap analysis must be SPECIFIC AND TRACEABLE: every gap_analysis item MUST include a non-empty `trace` array
+citing the concrete evidence you used (repo name, path observed, evidence string). Never fabricate a path;
+only cite paths from the DATA.signals section. If no path is available, put `path: null` and still describe
+the observed signal (e.g., 'no tests/ directory in react-realtime-board'). Every bullet must feel like a PR
+review comment — specific enough that the developer can click through and verify.
 Role matches use Intern, SDE1, SDE2 with realistic % (0-100).
 Market rank is percentile 1-99 (higher = better).
 Confidence is 0-100."""
@@ -39,7 +42,12 @@ Return JSON exactly in this shape:
     {"icon": "alert-triangle|layers|flask-conical|git-branch|code-2|database|lock|file-text|test-tube|workflow|accessibility|network",
      "severity": "high|medium|low",
      "title": "short headline",
-     "detail": "2-3 sentence specific feedback mentioning tech observed"}
+     "detail": "2-3 sentence specific feedback mentioning tech observed",
+     "trace": [
+        {"repo": "repo-name", "evidence": "what you observed (e.g., 'no tests/ folder')",
+         "path": "relative/path/or/null", "url": "https://github.com/.../blob/HEAD/path or null"}
+     ]
+    }
   ],
   "role_matches": [
     {"role": "Intern", "match_pct": int, "rationale": "short"},
@@ -53,9 +61,11 @@ Return JSON exactly in this shape:
 
 def _build_analysis_prompt(profile: Dict[str, Any], ai_commits: Dict[str, Any]) -> str:
     repos_summary = []
+    signals = profile.get("signals", {}) or {}
     for r in profile.get("repos", [])[:10]:
+        name = r.get("name")
         repos_summary.append({
-            "name": r.get("name"),
+            "name": name,
             "language": r.get("language"),
             "stars": r.get("stargazers_count", 0),
             "size_kb": r.get("size", 0),
@@ -63,6 +73,7 @@ def _build_analysis_prompt(profile: Dict[str, Any], ai_commits: Dict[str, Any]) 
             "has_readme": r.get("has_readme", False),
             "topics": r.get("topics", [])[:5],
             "description": (r.get("description") or "")[:180],
+            "signals": signals.get(name, {}),
         })
     payload = {
         "user": profile.get("user", {}),
@@ -75,7 +86,8 @@ def _build_analysis_prompt(profile: Dict[str, Any], ai_commits: Dict[str, Any]) 
         },
     }
     return (
-        "Evaluate this developer. Be specific, reference actual repo names / languages / patterns.\n"
+        "Evaluate this developer. Be specific, reference actual repo names / languages / file paths observed in signals. "
+        "Every gap bullet MUST include a `trace` array pointing at the exact evidence (repo + path + url) from signals.\n"
         + "DATA:\n" + json.dumps(payload, indent=2)
         + "\n\n" + RESPONSE_SCHEMA_HINT
         + "\nReturn ONLY the JSON object. No prose."
@@ -198,6 +210,28 @@ def _clamp(n: Any, lo: int = 0, hi: int = 100, default: int = 50) -> int:
     return max(lo, min(hi, x))
 
 
+def _sanitize_gap(g: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure each gap item has a clean `trace` list."""
+    traces = g.get("trace") or []
+    clean: List[Dict[str, Any]] = []
+    for t in traces:
+        if not isinstance(t, dict):
+            continue
+        clean.append({
+            "repo": str(t.get("repo") or "")[:80] or None,
+            "evidence": str(t.get("evidence") or "")[:200] or None,
+            "path": (str(t.get("path"))[:160] if t.get("path") else None),
+            "url": (str(t.get("url"))[:500] if t.get("url") else None),
+        })
+    return {
+        "icon": g.get("icon") or "alert-triangle",
+        "severity": g.get("severity") or "medium",
+        "title": str(g.get("title") or "")[:120],
+        "detail": str(g.get("detail") or "")[:600],
+        "trace": clean[:5],
+    }
+
+
 def _sanitize_analysis(d: Dict[str, Any]) -> Dict[str, Any]:
     cats = d.get("categories", {}) or {}
     out = {
@@ -213,7 +247,7 @@ def _sanitize_analysis(d: Dict[str, Any]) -> Dict[str, Any]:
             "system_design": _clamp(cats.get("system_design"), 0, 100, 45),
         },
         "strengths": d.get("strengths", [])[:6],
-        "gap_analysis": (d.get("gap_analysis") or [])[:8],
+        "gap_analysis": [_sanitize_gap(g) for g in (d.get("gap_analysis") or [])[:8]],
         "role_matches": d.get("role_matches", []),
         "highlight_weak_areas": d.get("highlight_weak_areas", [])[:3],
     }
@@ -228,6 +262,7 @@ def _sanitize_analysis(d: Dict[str, Any]) -> Dict[str, Any]:
 
 def _heuristic_analysis(profile: Dict[str, Any], ai_commits: Dict[str, Any]) -> Dict[str, Any]:
     repos = profile.get("repos", [])
+    signals = profile.get("signals", {}) or {}
     n = len(repos)
     stars = sum(r.get("stargazers_count", 0) for r in repos)
     has_readmes = sum(1 for r in repos if r.get("has_readme"))
@@ -244,16 +279,61 @@ def _heuristic_analysis(profile: Dict[str, Any], ai_commits: Dict[str, Any]) -> 
         "problem_solving": min(100, 35 + n + large * 3),
         "system_design": min(100, 25 + large * 6 + int(stars > 20) * 15),
     }
-    gaps = [
-        {"icon": "test-tube", "severity": "high", "title": "No visible test coverage",
-         "detail": f"Across {n} repos we don't see CI configs or test folders beyond superficial. Add pytest/jest suites with GitHub Actions."},
-        {"icon": "layers", "severity": "medium", "title": "Flat architecture",
-         "detail": "Most projects show top-level single-module layouts. Introduce services/domains/handlers separation, especially in backend repos."},
-        {"icon": "file-text", "severity": "medium", "title": "Sparse READMEs",
-         "detail": f"{n - has_readmes} repos lack proper READMEs. Add problem, architecture diagram, and run instructions."},
-        {"icon": "workflow", "severity": "low", "title": "No CI/CD signal",
-         "detail": "No `.github/workflows` detected. Wire up GitHub Actions for lint + tests on PR."},
-    ]
+
+    # Build traceable evidence per gap
+    missing_tests = []       # list of (repo, base_url)
+    missing_ci = []
+    missing_readme = []
+    missing_lint = []
+    for name, s in signals.items():
+        base = s.get("base_url") or f"https://github.com/.../{name}"
+        if not s.get("tests", {}).get("found"):
+            missing_tests.append((name, base))
+        if not s.get("ci", {}).get("found"):
+            missing_ci.append((name, base))
+        if not s.get("readme", {}).get("found"):
+            missing_readme.append((name, base))
+        if not s.get("lint_config", {}).get("found"):
+            missing_lint.append((name, base))
+
+    def _tr_missing(items, evidence):
+        return [
+            {"repo": r, "evidence": evidence, "path": None, "url": url}
+            for r, url in items[:4]
+        ]
+
+    gaps = []
+    if missing_tests:
+        gaps.append({
+            "icon": "test-tube", "severity": "high", "title": "No visible test coverage",
+            "detail": f"{len(missing_tests)} of your top repos have no `tests/` or `__tests__/` folder. Add pytest/jest suites and wire them into CI so regressions can't land.",
+            "trace": _tr_missing(missing_tests, "no tests/ or __tests__/ folder at repo root"),
+        })
+    if missing_ci:
+        gaps.append({
+            "icon": "workflow", "severity": "medium", "title": "No CI/CD pipeline",
+            "detail": "GitHub Actions (or equivalent) is missing — every PR currently merges unverified.",
+            "trace": _tr_missing(missing_ci, "no .github/workflows directory"),
+        })
+    if missing_readme:
+        gaps.append({
+            "icon": "file-text", "severity": "medium", "title": "Undocumented projects",
+            "detail": "Missing READMEs make it impossible for reviewers (or future-you) to onboard. Include: problem statement, architecture, run steps.",
+            "trace": _tr_missing(missing_readme, "no README.md at repo root"),
+        })
+    if missing_lint:
+        gaps.append({
+            "icon": "code-2", "severity": "low", "title": "No lint / format config",
+            "detail": "No `.eslintrc`, `ruff.toml`, `.prettierrc`, or `tsconfig.json` detected. Add one to enforce consistency on every PR.",
+            "trace": _tr_missing(missing_lint, "no lint/formatter config file at repo root"),
+        })
+    if not gaps:
+        gaps.append({
+            "icon": "alert-triangle", "severity": "low", "title": "Keep shipping",
+            "detail": "Signals look solid. Focus on depth: pick one repo and take it to production-grade.",
+            "trace": [],
+        })
+
     return _sanitize_analysis({
         "skill_level": level,
         "overall_score": score,

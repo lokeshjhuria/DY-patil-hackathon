@@ -95,6 +95,66 @@ async def fetch_repo_languages(owner: str, repo: str) -> Dict[str, int]:
             return {}
 
 
+async def fetch_repo_signals(owner: str, repo: str, default_branch: str = "HEAD") -> Dict[str, Any]:
+    """
+    Scrape the top-level file tree for evidence of engineering practices.
+    Returns a dict of boolean / list signals each paired with an evidence URL.
+    """
+    tree_url = f"{GITHUB_API}/repos/{owner}/{repo}/git/trees/{default_branch}?recursive=0"
+    async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": USER_AGENT}) as c:
+        try:
+            r = await c.get(tree_url)
+            if r.status_code != 200:
+                return {"error": f"tree fetch {r.status_code}"}
+            items = r.json().get("tree", []) or []
+        except Exception as e:
+            return {"error": str(e)}
+
+    names = [it.get("path", "") for it in items]
+    lower = [n.lower() for n in names]
+
+    def has_any(prefixes):
+        return [n for n, nl in zip(names, lower) if any(nl.startswith(p) or nl == p.rstrip("/") for p in prefixes)]
+
+    tests = has_any(["test/", "tests/", "__tests__/", "spec/", "specs/"])
+    ci = has_any([".github/workflows", ".circleci/", ".travis.yml", ".gitlab-ci.yml"])
+    docker = [n for n, nl in zip(names, lower) if nl in ("dockerfile", "docker-compose.yml", "docker-compose.yaml")]
+    readme = [n for n, nl in zip(names, lower) if nl.startswith("readme")]
+    pkg_manifests = [n for n, nl in zip(names, lower) if nl in (
+        "package.json", "requirements.txt", "pyproject.toml", "cargo.toml",
+        "go.mod", "pom.xml", "gemfile", "composer.json"
+    )]
+    lint = [n for n, nl in zip(names, lower) if nl in (
+        ".eslintrc", ".eslintrc.js", ".eslintrc.json", ".prettierrc",
+        ".ruff.toml", "ruff.toml", ".flake8", ".pylintrc", "tsconfig.json",
+    ) or nl.startswith((".eslintrc", ".prettierrc"))]
+    env_samples = [n for n, nl in zip(names, lower) if nl in (".env.example", ".env.sample", ".env.dist")]
+    license_file = [n for n, nl in zip(names, lower) if nl.startswith("license")]
+    src_folders = [n for n, nl in zip(names, lower) if nl in ("src", "src/", "lib", "lib/", "app", "app/")]
+
+    base = f"https://github.com/{owner}/{repo}"
+    def _url(p: str) -> str:
+        return f"{base}/blob/HEAD/{p}" if "." in p.split("/")[-1] else f"{base}/tree/HEAD/{p}"
+
+    def _evidence(paths):
+        return [{"path": p, "url": _url(p)} for p in paths[:3]]
+
+    return {
+        "tests": {"found": bool(tests), "evidence": _evidence(tests)},
+        "ci": {"found": bool(ci), "evidence": _evidence(ci)},
+        "docker": {"found": bool(docker), "evidence": _evidence(docker)},
+        "readme": {"found": bool(readme), "evidence": _evidence(readme)},
+        "pkg_manifest": {"found": bool(pkg_manifests), "evidence": _evidence(pkg_manifests)},
+        "lint_config": {"found": bool(lint), "evidence": _evidence(lint)},
+        "env_sample": {"found": bool(env_samples), "evidence": _evidence(env_samples)},
+        "license": {"found": bool(license_file), "evidence": _evidence(license_file)},
+        "src_folder": {"found": bool(src_folders), "evidence": _evidence(src_folders)},
+        "file_count": len(names),
+        "base_url": base,
+    }
+
+
+
 def parse_github_url(url: str) -> Optional[Dict[str, str]]:
     """Parse a GitHub URL into {type: user|repo, owner, repo?}."""
     url = (url or "").strip().rstrip("/")
@@ -181,6 +241,78 @@ def detect_ai_commits(commits: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 # ---------------- Demo profile ----------------
+def demo_signals() -> Dict[str, Dict[str, Any]]:
+    """Per-repo signals for the demo profile with clickable URLs."""
+    base = lambda r: f"https://github.com/demo-dev/{r}"  # noqa: E731
+    return {
+        "expense-tracker-api": {
+            "tests": {"found": False, "evidence": []},
+            "ci": {"found": False, "evidence": []},
+            "docker": {"found": True, "evidence": [{"path": "Dockerfile", "url": f"{base('expense-tracker-api')}/blob/HEAD/Dockerfile"}]},
+            "readme": {"found": True, "evidence": [{"path": "README.md", "url": f"{base('expense-tracker-api')}/blob/HEAD/README.md"}]},
+            "pkg_manifest": {"found": True, "evidence": [{"path": "requirements.txt", "url": f"{base('expense-tracker-api')}/blob/HEAD/requirements.txt"}]},
+            "lint_config": {"found": False, "evidence": []},
+            "env_sample": {"found": False, "evidence": []},
+            "license": {"found": False, "evidence": []},
+            "src_folder": {"found": False, "evidence": []},
+            "file_count": 14,
+            "base_url": base("expense-tracker-api"),
+        },
+        "react-realtime-board": {
+            "tests": {"found": False, "evidence": []},
+            "ci": {"found": False, "evidence": []},
+            "docker": {"found": False, "evidence": []},
+            "readme": {"found": True, "evidence": [{"path": "README.md", "url": f"{base('react-realtime-board')}/blob/HEAD/README.md"}]},
+            "pkg_manifest": {"found": True, "evidence": [{"path": "package.json", "url": f"{base('react-realtime-board')}/blob/HEAD/package.json"}]},
+            "lint_config": {"found": True, "evidence": [{"path": ".eslintrc.js", "url": f"{base('react-realtime-board')}/blob/HEAD/.eslintrc.js"}]},
+            "env_sample": {"found": False, "evidence": []},
+            "license": {"found": True, "evidence": [{"path": "LICENSE", "url": f"{base('react-realtime-board')}/blob/HEAD/LICENSE"}]},
+            "src_folder": {"found": True, "evidence": [{"path": "src", "url": f"{base('react-realtime-board')}/tree/HEAD/src"}]},
+            "file_count": 48,
+            "base_url": base("react-realtime-board"),
+        },
+        "algo-playground": {
+            "tests": {"found": True, "evidence": [{"path": "tests", "url": f"{base('algo-playground')}/tree/HEAD/tests"}]},
+            "ci": {"found": False, "evidence": []},
+            "docker": {"found": False, "evidence": []},
+            "readme": {"found": True, "evidence": [{"path": "README.md", "url": f"{base('algo-playground')}/blob/HEAD/README.md"}]},
+            "pkg_manifest": {"found": True, "evidence": [{"path": "requirements.txt", "url": f"{base('algo-playground')}/blob/HEAD/requirements.txt"}]},
+            "lint_config": {"found": False, "evidence": []},
+            "env_sample": {"found": False, "evidence": []},
+            "license": {"found": False, "evidence": []},
+            "src_folder": {"found": False, "evidence": []},
+            "file_count": 22,
+            "base_url": base("algo-playground"),
+        },
+        "portfolio-site": {
+            "tests": {"found": False, "evidence": []},
+            "ci": {"found": True, "evidence": [{"path": ".github/workflows/deploy.yml", "url": f"{base('portfolio-site')}/blob/HEAD/.github/workflows/deploy.yml"}]},
+            "docker": {"found": False, "evidence": []},
+            "readme": {"found": False, "evidence": []},
+            "pkg_manifest": {"found": True, "evidence": [{"path": "package.json", "url": f"{base('portfolio-site')}/blob/HEAD/package.json"}]},
+            "lint_config": {"found": False, "evidence": []},
+            "env_sample": {"found": False, "evidence": []},
+            "license": {"found": False, "evidence": []},
+            "src_folder": {"found": False, "evidence": []},
+            "file_count": 12,
+            "base_url": base("portfolio-site"),
+        },
+        "ml-handwritten-digits": {
+            "tests": {"found": False, "evidence": []},
+            "ci": {"found": False, "evidence": []},
+            "docker": {"found": False, "evidence": []},
+            "readme": {"found": True, "evidence": [{"path": "README.md", "url": f"{base('ml-handwritten-digits')}/blob/HEAD/README.md"}]},
+            "pkg_manifest": {"found": True, "evidence": [{"path": "requirements.txt", "url": f"{base('ml-handwritten-digits')}/blob/HEAD/requirements.txt"}]},
+            "lint_config": {"found": False, "evidence": []},
+            "env_sample": {"found": False, "evidence": []},
+            "license": {"found": False, "evidence": []},
+            "src_folder": {"found": False, "evidence": []},
+            "file_count": 18,
+            "base_url": base("ml-handwritten-digits"),
+        },
+    }
+
+
 def demo_profile() -> Dict[str, Any]:
     return {
         "user": {
@@ -204,6 +336,7 @@ def demo_profile() -> Dict[str, Any]:
         ],
         "languages": {"Python": 48, "TypeScript": 31, "JavaScript": 12, "Go": 6, "CSS": 3},
         "activity": _demo_activity(),
+        "signals": demo_signals(),
         "demo": True,
     }
 

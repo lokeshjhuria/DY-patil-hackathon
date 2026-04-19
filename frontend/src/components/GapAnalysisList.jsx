@@ -29,6 +29,7 @@ export default function GapAnalysisList({ gaps = [] }) {
       {gaps.map((g, i) => {
         const Icon = ICON_MAP[g.icon] || LIcons.AlertCircle;
         const s = SEV[g.severity] || SEV.medium;
+        const traces = (g.trace || []).filter((t) => t && (t.repo || t.evidence || t.url));
         return (
           <li
             key={i}
@@ -50,6 +51,47 @@ export default function GapAnalysisList({ gaps = [] }) {
                 <span className="text-sm font-medium">{g.title}</span>
               </div>
               <p className="text-sm text-white/60 leading-relaxed">{g.detail}</p>
+
+              {traces.length > 0 && (
+                <div className="mt-3 pt-3 border-t border-white/5" data-testid={`gap-trace-${i}`}>
+                  <div className="overline mb-2" style={{ color: s.color }}>EVIDENCE · TRACED</div>
+                  <div className="flex flex-wrap gap-2">
+                    {traces.map((t, j) => {
+                      const label = t.path ? `${t.repo} · ${t.path}` : t.repo;
+                      const Tag = t.url ? "a" : "span";
+                      return (
+                        <Tag
+                          key={j}
+                          {...(t.url ? { href: t.url, target: "_blank", rel: "noreferrer" } : {})}
+                          title={t.evidence || ""}
+                          data-testid={`gap-${i}-trace-${j}`}
+                          className={`group inline-flex items-center gap-2 px-2.5 py-1 text-[11px] font-mono-data border transition ${
+                            t.url ? "hover:bg-white/5 cursor-pointer" : "cursor-default"
+                          }`}
+                          style={{ borderColor: s.border, color: "rgba(255,255,255,0.85)" }}
+                        >
+                          <LIcons.GitBranch className="w-3 h-3" style={{ color: s.color }} />
+                          <span className="truncate max-w-[260px]">{label}</span>
+                          {t.url && <LIcons.ExternalLink className="w-2.5 h-2.5 text-white/40 group-hover:text-white" />}
+                        </Tag>
+                      );
+                    })}
+                  </div>
+                  {traces.some((t) => t.evidence) && (
+                    <ul className="mt-2 space-y-0.5">
+                      {traces
+                        .filter((t) => t.evidence)
+                        .slice(0, 3)
+                        .map((t, j) => (
+                          <li key={j} className="text-[11px] text-white/40 font-mono-data">
+                            <span className="text-white/30">▸</span> {t.repo ? `${t.repo}: ` : ""}
+                            {t.evidence}
+                          </li>
+                        ))}
+                    </ul>
+                  )}
+                </div>
+              )}
             </div>
           </li>
         );
