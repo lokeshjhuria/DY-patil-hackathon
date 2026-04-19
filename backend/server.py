@@ -76,6 +76,8 @@ async def _user_from_session_token(token: str) -> Optional[Dict[str, Any]]:
     if not sess:
         return None
     exp = sess.get("expires_at")
+    if exp is None:
+        return None
     if isinstance(exp, str):
         exp = datetime.fromisoformat(exp)
     if exp.tzinfo is None:
@@ -342,6 +344,8 @@ async def analyze(body: AnalyzeRequest, user: Dict[str, Any] = Depends(get_curre
 
     report_id = f"rep_{uuid.uuid4().hex[:12]}"
     now = datetime.now(timezone.utc)
+    # prune heavy fields before persistence
+    profile.pop("all_commits", None)
     doc = {
         "report_id": report_id,
         "user_id": user["user_id"],
@@ -351,8 +355,6 @@ async def analyze(body: AnalyzeRequest, user: Dict[str, Any] = Depends(get_curre
         "analysis": analysis,
         "created_at": now.isoformat(),
     }
-    # avoid saving giant all_commits in report document (only keep summary)
-    doc["profile"].pop("all_commits", None)
     await db.reports.insert_one(doc)
 
     return _strip_mongo(doc)
